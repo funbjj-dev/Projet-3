@@ -1,0 +1,24 @@
+# Démonstration des structures de contrôle et de la substitution
+export COURS="Systèmes d’Exploitation"
+osinfo
+
+for mot in mini shell
+do
+    say "$mot"
+done
+
+n=0
+while test "$n" -lt 3
+do
+    say "Tour ${n}"
+    n=$(expr "$n" + 1)
+done
+
+if test "$n" -eq 3
+then
+    say "Boucle terminée"
+else
+    say "Valeur inattendue"
+fi
+
+say "Cours : $COURS"
