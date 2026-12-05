@@ -1,7 +1,6 @@
 #include "ocsh.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,20 +49,41 @@ static void run_rc(Shell *shell)
     free(path);
 }
 
-static int read_stream(Shell *shell)
+static void run_session(Shell *shell, bool interactive)
 {
     char *line = NULL;
     size_t capacity = 0;
-    /* Une commande peut lire sur stdin, donc le shell évite la lecture anticipée. */
-    setvbuf(stdin, NULL, _IONBF, 0);
-    while (!shell->exiting && getline(&line, &capacity, stdin) >= 0)
-        run_text(shell, line);
-    if (ferror(stdin)) {
+    if (interactive)
+        run_rc(shell);
+    else
+        /* Une commande peut elle-même lire stdin. */
+        setvbuf(stdin, NULL, _IONBF, 0);
+
+    while (!shell->exiting) {
+        if (!interactive) {
+            if (getline(&line, &capacity, stdin) < 0)
+                break;
+            run_text(shell, line);
+            continue;
+        }
+        interrupted = 0;
+        line = read_interactive();
+        if (interrupted)
+            shell->status = 130;
+        else if (line) {
+            remember(line);
+            run_text(shell, line);
+        } else {
+            break;
+        }
+        free(line);
+        line = NULL;
+    }
+    if (!interactive && ferror(stdin)) {
         perror("ocsh: stdin");
         shell->status = 1;
     }
     free(line);
-    return shell->status;
 }
 
 int main(int argc, char **argv)
@@ -80,33 +100,12 @@ int main(int argc, char **argv)
     bool interactive = argc == 1 && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
     install_signals(interactive);
     Shell shell = {0};
-    if (!interactive) {
-        int status;
-        if (command)
-            status = run_text(&shell, argv[2]);
-        else if (argc == 2)
-            status = run_file(&shell, argv[1], false);
-        else
-            status = read_stream(&shell);
-        free_variables(&shell);
-        return status;
-    }
-
-    run_rc(&shell);
-    while (!shell.exiting) {
-        interrupted = 0;
-        char *line = read_interactive();
-        if (interrupted) {
-            free(line);
-            shell.status = 130;
-            continue;
-        }
-        if (!line)
-            break;
-        remember(line);
-        run_text(&shell, line);
-        free(line);
-    }
+    if (command)
+        shell.status = run_text(&shell, argv[2]);
+    else if (argc == 2)
+        shell.status = run_file(&shell, argv[1], false);
+    else
+        run_session(&shell, interactive);
     free_history();
     free_variables(&shell);
     return shell.status;

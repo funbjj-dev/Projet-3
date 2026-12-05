@@ -105,8 +105,10 @@ const char *get_variable(const Shell *shell, const char *name)
     return getenv(name);
 }
 
-static void free_variable(Variable *item)
+static void remove_variable(Variable **slot)
 {
+    Variable *item = *slot;
+    *slot = item->next;
     free(item->name);
     free(item->value);
     free(item);
@@ -114,11 +116,8 @@ static void free_variable(Variable *item)
 
 void free_variables(Shell *shell)
 {
-    while (shell->variables) {
-        Variable *item = shell->variables;
-        shell->variables = item->next;
-        free_variable(item);
-    }
+    while (shell->variables)
+        remove_variable(&shell->variables);
 }
 
 int set_variable(Shell *shell, const char *name, const char *value, bool exported)
@@ -131,11 +130,8 @@ int set_variable(Shell *shell, const char *name, const char *value, bool exporte
             perror("ocsh: setenv");
             return -1;
         }
-        if (*slot) {
-            Variable *item = *slot;
-            *slot = item->next;
-            free_variable(item);
-        }
+        if (*slot)
+            remove_variable(slot);
         return 0;
     }
 
@@ -149,37 +145,41 @@ int set_variable(Shell *shell, const char *name, const char *value, bool exporte
     return 0;
 }
 
-int assign_variable(Shell *shell, const char *assignment)
+static int update_variable(Shell *shell, char *word, bool exported)
 {
-    const char *equals = strchr(assignment, '=');
-    char *name = copy_range(assignment, (size_t)(equals - assignment));
-    int status = set_variable(shell, name, equals + 1, false);
-    free(name);
-    return status < 0 ? 1 : 0;
+    char *equals = strchr(word, '=');
+    if (equals)
+        *equals = '\0';
+    int status;
+    if (!variable_name(word)) {
+        fprintf(stderr, "export: nom invalide: %s\n", word);
+        status = 2;
+    } else {
+        const char *value = equals ? equals + 1 : get_variable(shell, word);
+        status = set_variable(shell, word, value ? value : "", exported) < 0;
+    }
+    if (equals)
+        *equals = '=';
+    return status;
 }
 
-static int export_variables(Shell *shell, size_t argc, char **argv)
+int assign_variable(Shell *shell, char *assignment)
 {
-    if (argc == 1) {
+    return update_variable(shell, assignment, false);
+}
+
+static int export_variables(Shell *shell, char **argv)
+{
+    if (!*argv) {
         extern char **environ;
         for (char **item = environ; *item; ++item)
             puts(*item);
-        return 0;
     }
     int status = 0;
-    for (size_t i = 1; i < argc; ++i) {
-        const char *equals = strchr(argv[i], '=');
-        char *name = equals ? copy_range(argv[i], (size_t)(equals - argv[i])) : argv[i];
-        if (!variable_name(name)) {
-            fprintf(stderr, "export: nom invalide: %s\n", name);
-            status = 2;
-        } else {
-            const char *value = equals ? equals + 1 : get_variable(shell, name);
-            if (set_variable(shell, name, value ? value : "", true) < 0)
-                status = 1;
-        }
-        if (equals)
-            free(name);
+    for (; *argv; ++argv) {
+        int result = update_variable(shell, *argv, true);
+        if (result)
+            status = result;
     }
     return status;
 }
@@ -192,7 +192,7 @@ int builtin(Shell *shell, size_t argc, char **argv)
     if (strcmp(name, "quit") == 0)
         return quit_shell(shell, argc, argv);
     if (strcmp(name, "export") == 0)
-        return export_variables(shell, argc, argv);
+        return export_variables(shell, argv + 1);
     if (strcmp(name, "path") == 0) {
         char *directory = getcwd(NULL, 0);
         if (!directory) {
