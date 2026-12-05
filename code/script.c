@@ -58,18 +58,14 @@ static void free_nodes(Node *node)
     }
 }
 
-static bool command_boundary(TokenKind kind)
-{
-    return kind == SEPARATOR || kind == BACKGROUND || kind == END;
-}
-
 /* Valide toute la liste avant de lancer la moindre commande. */
 static void parse_command(Parser *parser, Node *node)
 {
     bool have_word = false;
     node->first = parser->position;
-    while (!command_boundary(current(parser)->kind)) {
-        TokenKind kind = current(parser)->kind;
+    TokenKind kind;
+    while ((kind = current(parser)->kind) != BACKGROUND &&
+           kind != END && kind != SEPARATOR) {
         ++parser->position;
         if (kind == WORD) {
             have_word = true;
@@ -97,8 +93,20 @@ static void parse_command(Parser *parser, Node *node)
 static Node *parse_list(Parser *parser, const char *stop, const char *other,
                         unsigned depth);
 
+static bool require_word(Parser *parser, const char *word)
+{
+    if (parser->error)
+        return false;
+    if (take_word(parser, word))
+        return true;
+    parser->error = word;
+    return false;
+}
+
 static void parse_control(Parser *parser, Node *node, unsigned depth)
 {
+    bool conditional = node->kind == IF;
+    const char *closing = conditional ? "fi" : "done";
     if (node->kind == FOR) {
         node->first = parser->position;
         if (current(parser)->kind != WORD || !variable_name(current(parser)->raw)) {
@@ -106,10 +114,8 @@ static void parse_control(Parser *parser, Node *node, unsigned depth)
             return;
         }
         ++parser->position;
-        if (!take_word(parser, "in")) {
-            parser->error = "for attend in";
+        if (!require_word(parser, "in"))
             return;
-        }
         while (current(parser)->kind == WORD)
             ++parser->position;
         node->end = parser->position;
@@ -119,29 +125,16 @@ static void parse_control(Parser *parser, Node *node, unsigned depth)
         }
         skip_separators(parser);
     } else {
-        node->condition = parse_list(parser, node->kind == IF ? "then" : "do",
-                                     NULL, depth + 1);
-        if (parser->error)
-            return;
-        if (!node->condition) {
+        node->condition = parse_list(parser, conditional ? "then" : "do", NULL, depth);
+        if (!node->condition && !parser->error)
             parser->error = "condition manquante";
-            return;
-        }
     }
-
-    const char *opening = node->kind == IF ? "then" : "do";
-    const char *closing = node->kind == IF ? "fi" : "done";
-    if (!take_word(parser, opening)) {
-        parser->error = node->kind == IF ? "then attendu" : "do attendu";
+    if (!require_word(parser, conditional ? "then" : "do"))
         return;
-    }
-    node->body = parse_list(parser, closing, node->kind == IF ? "else" : NULL,
-                            depth + 1);
+    node->body = parse_list(parser, closing, conditional ? "else" : NULL, depth);
     if (!parser->error && take_word(parser, "else"))
-        node->otherwise = parse_list(parser, closing, NULL, depth + 1);
-    if (!parser->error && !take_word(parser, closing))
-        parser->error = node->kind == IF ? "fi attendu" : "done attendu";
-    if (!parser->error && current(parser)->kind != END &&
+        node->otherwise = parse_list(parser, closing, NULL, depth);
+    if (require_word(parser, closing) && current(parser)->kind != END &&
         current(parser)->kind != SEPARATOR)
         parser->error = "séparateur attendu après fi ou done";
 }
@@ -179,7 +172,7 @@ static Node *parse_list(Parser *parser, const char *stop, const char *other,
         if (kind == COMMAND)
             parse_command(parser, node);
         else
-            parse_control(parser, node, depth);
+            parse_control(parser, node, depth + 1);
         if (parser->error)
             break;
         skip_separators(parser);
@@ -194,29 +187,22 @@ static int run_for(Shell *shell, const Tokens *tokens, const Node *node)
     const char *name = tokens->items[node->first].raw;
     size_t start = node->first + 2;
     size_t count = node->end - start;
-    if (!count)
-        return 0;
-
-    /* Toutes les valeurs sont calculées avant de modifier la variable de boucle. */
-    char **values = resize(NULL, count * sizeof(char *));
+    /* Calcule les valeurs avant de changer la variable de boucle. */
+    char **values = resize(NULL, (count + 1) * sizeof(char *));
     size_t ready = 0;
-    int status = 0;
-    while (ready < count) {
+    for (; ready < count; ++ready) {
         values[ready] = expand(shell, tokens->items[start + ready].raw);
-        if (!values[ready]) {
+        if (!values[ready])
+            break;
+    }
+    int status = ready == count ? 0 : 1;
+    for (size_t i = 0; ready == count && i < count &&
+                       !shell->exiting && !interrupted; ++i) {
+        if (set_variable(shell, name, values[i], false) < 0) {
             status = 1;
             break;
         }
-        ++ready;
-    }
-    if (ready == count) {
-        for (size_t i = 0; i < count && !shell->exiting && !interrupted; ++i) {
-            if (set_variable(shell, name, values[i], false) < 0) {
-                status = 1;
-                break;
-            }
-            status = run_list(shell, tokens, node->body);
-        }
+        status = run_list(shell, tokens, node->body);
     }
     for (size_t i = 0; i < ready; ++i)
         free(values[i]);
@@ -232,24 +218,19 @@ static int run_list(Shell *shell, const Tokens *tokens, const Node *node)
         case COMMAND:
             status = execute(shell, tokens, node->first, node->end);
             break;
-        case IF: {
-            int condition = run_list(shell, tokens, node->condition);
-            if (shell->exiting || interrupted)
-                return condition;
-            status = run_list(shell, tokens, condition == 0 ? node->body : node->otherwise);
-            break;
-        }
-        case WHILE:
+        case IF:
+        case WHILE: {
             status = 0;
-            while (!shell->exiting && !interrupted) {
+            do {
                 int condition = run_list(shell, tokens, node->condition);
                 if (shell->exiting || interrupted)
                     return condition;
-                if (condition != 0)
+                if (condition && node->kind == WHILE)
                     break;
-                status = run_list(shell, tokens, node->body);
-            }
+                status = run_list(shell, tokens, condition ? node->otherwise : node->body);
+            } while (node->kind == WHILE && !shell->exiting && !interrupted);
             break;
+        }
         case FOR:
             status = run_for(shell, tokens, node);
             break;

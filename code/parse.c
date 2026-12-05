@@ -23,13 +23,7 @@ char *copy_range(const char *start, size_t length)
     return copy;
 }
 
-typedef struct {
-    char *text;
-    size_t length;
-    size_t capacity;
-} Buffer;
-
-static void append(Buffer *buffer, const char *text, size_t length)
+void append_text(Buffer *buffer, const char *text, size_t length)
 {
     size_t required = buffer->length + length + 1;
     if (required > buffer->capacity) {
@@ -44,89 +38,46 @@ static void append(Buffer *buffer, const char *text, size_t length)
 static TokenKind operator_at(const char *text, size_t *width)
 {
     *width = 1;
+    if (strncmp(text, "->", 2) == 0 || strncmp(text, ">>", 2) == 0) {
+        *width = 2;
+        return *text == '-' ? PIPE : APPEND;
+    }
     switch (*text) {
     case '\0': return END;
     case '&': return BACKGROUND;
     case '<': return INPUT;
+    case '>': return OUTPUT;
     case ';': case '\n': return SEPARATOR;
-    case '>':
-        if (text[1] == '>') {
-            *width = 2;
-            return APPEND;
-        }
-        return OUTPUT;
-    case '-':
-        if (text[1] == '>') {
-            *width = 2;
-            return PIPE;
-        }
-        break;
+    default: return WORD;
     }
-    return WORD;
 }
 
-/* Repère la fermeture en ignorant les guillemets et substitutions imbriquées. */
-static const char *closing(const char *text, char delimiter, unsigned depth)
+/* La même analyse des guillemets sert aux mots et aux substitutions. */
+static const char *scan_word(const char *p, char delimiter, unsigned depth)
 {
-    if (depth > 64)
+    if (depth > 65)
         return NULL;
     char quote = 0;
-    for (const char *p = text; *p; ++p) {
-        if (*p == '\\' && quote != '\'' && p[1]) {
-            ++p;
-            continue;
-        }
-        if (!quote && *p == delimiter)
-            return p;
-        if (*p == quote) {
-            quote = 0;
-            continue;
-        }
-        if (quote != '\'' && (*p == '`' || (*p == '$' && p[1] == '('))) {
-            bool backtick = *p == '`';
-            const char *end = closing(p + (backtick ? 1 : 2),
-                                      backtick ? '`' : ')', depth + 1);
-            if (!end)
-                return NULL;
-            p = end;
-            continue;
-        }
-        if (!quote && (*p == '\'' || *p == '"'))
-            quote = *p;
-    }
-    return NULL;
-}
-
-static const char *word_end(const char *text)
-{
-    char quote = 0;
-    for (const char *p = text; ; ++p) {
+    for (; *p; ++p) {
         size_t width;
-        if (!*p)
-            return quote ? NULL : p;
-        if (!quote && (isspace((unsigned char)*p) ||
-                       operator_at(p, &width) != WORD))
+        if (!quote && (delimiter ? *p == delimiter :
+                       isspace((unsigned char)*p) || operator_at(p, &width) != WORD))
             return p;
         if (*p == '\\' && quote != '\'') {
-            if (!p[1])
+            if (!*++p)
                 return NULL;
-            ++p;
-            continue;
-        }
-        if (*p == quote) {
+        } else if (*p == quote) {
             quote = 0;
-            continue;
-        }
-        if (quote != '\'' && (*p == '`' || (*p == '$' && p[1] == '('))) {
-            bool backtick = *p == '`';
-            p = closing(p + (backtick ? 1 : 2), backtick ? '`' : ')', 0);
+        } else if (!quote && (*p == '\'' || *p == '"')) {
+            quote = *p;
+        } else if (quote != '\'' && (*p == '\x60' || strncmp(p, "$(", 2) == 0)) {
+            bool backtick = *p == '\x60';
+            p = scan_word(p + (backtick ? 1 : 2), backtick ? '\x60' : ')', depth + 1);
             if (!p)
                 return NULL;
-            continue;
         }
-        if (!quote && (*p == '\'' || *p == '"'))
-            quote = *p;
     }
+    return quote || delimiter ? NULL : p;
 }
 
 int tokenize(const char *text, Tokens *tokens)
@@ -145,7 +96,7 @@ int tokenize(const char *text, Tokens *tokens)
         size_t width;
         TokenKind kind = operator_at(p, &width);
         if (kind == WORD) {
-            const char *end = word_end(p);
+            const char *end = scan_word(p, 0, 0);
             if (!end) {
                 fputs("ocsh: guillemet, échappement ou substitution incomplet\n", stderr);
                 free_tokens(tokens);
@@ -184,23 +135,24 @@ static bool name_byte(char value)
     return name_start(value) || isdigit((unsigned char)value);
 }
 
+static const char *name_end(const char *name)
+{
+    if (name_start(*name))
+        while (name_byte(*++name))
+            ;
+    return name;
+}
+
 bool variable_name(const char *name)
 {
-    if (!name_start(*name))
-        return false;
-    while (*++name)
-        if (!name_byte(*name))
-            return false;
-    return true;
+    const char *end = name_end(name);
+    return end != name && !*end;
 }
 
 bool assignment_word(const char *raw)
 {
-    if (!name_start(*raw))
-        return false;
-    while (name_byte(*++raw))
-        ;
-    return *raw == '=';
+    const char *end = name_end(raw);
+    return end != raw && *end == '=';
 }
 
 char *expand(Shell *shell, const char *raw)
@@ -219,13 +171,13 @@ char *expand(Shell *shell, const char *raw)
         if (*p == '\\' && quote != '\'' && p[1] &&
             (!quote || strchr("$`\\\"\n", p[1]))) {
             if (*++p != '\n')
-                append(&result, p, 1);
+                append_text(&result, p, 1);
             continue;
         }
         if (quote != '\'' && (*p == '`' || (*p == '$' && p[1] == '('))) {
             bool backtick = *p == '`';
             const char *start = p + (backtick ? 1 : 2);
-            const char *end = closing(start, backtick ? '`' : ')', 0);
+            const char *end = scan_word(start, backtick ? '`' : ')', 0);
             char *command = copy_range(start, (size_t)(end - start));
             char *output = capture(shell, command);
             free(command);
@@ -233,7 +185,7 @@ char *expand(Shell *shell, const char *raw)
                 free(result.text);
                 return NULL;
             }
-            append(&result, output, strlen(output));
+            append_text(&result, output, strlen(output));
             free(output);
             p = end;
             continue;
@@ -244,23 +196,15 @@ char *expand(Shell *shell, const char *raw)
                 if (p[1] == '?' || shell->last_background)
                     snprintf(number, sizeof(number), "%ld", p[1] == '?' ?
                              (long)shell->status : (long)shell->last_background);
-                append(&result, number, strlen(number));
+                append_text(&result, number, strlen(number));
                 ++p;
                 continue;
             }
-            const char *start = p + 1;
-            const char *end = start;
-            bool braced = *start == '{';
-            if (braced) {
-                ++start;
-                end = strchr(start, '}');
-                if (!end)
-                    goto invalid_variable;
-            } else if (name_start(*start)) {
-                do {
-                    ++end;
-                } while (name_byte(*end));
-            }
+            bool braced = p[1] == '{';
+            const char *start = p + (braced ? 2 : 1);
+            const char *end = braced ? strchr(start, '}') : name_end(start);
+            if (!end)
+                goto invalid_variable;
             if (braced || end > start) {
                 char *name = copy_range(start, (size_t)(end - start));
                 if (!variable_name(name)) {
@@ -269,13 +213,13 @@ char *expand(Shell *shell, const char *raw)
                 }
                 const char *value = get_variable(shell, name);
                 if (value)
-                    append(&result, value, strlen(value));
+                    append_text(&result, value, strlen(value));
                 free(name);
                 p = braced ? end : end - 1;
                 continue;
             }
         }
-        append(&result, p, 1);
+        append_text(&result, p, 1);
     }
     return result.text ? result.text : copy_range("", 0);
 

@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -51,42 +52,52 @@ static sigset_t block_children(void)
     return previous;
 }
 
-static int wait_for(pid_t pid)
+static int report_error(const char *operation)
 {
-    int status;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            perror("ocsh: waitpid");
-            return 1;
-        }
-    }
-    if (WIFSIGNALED(status))
-        return 128 + WTERMSIG(status);
-    return WEXITSTATUS(status);
+    perror(operation);
+    return -1;
+}
+
+static pid_t wait_child(pid_t pid, int *status)
+{
+    pid_t result;
+    do {
+        result = waitpid(pid, status, 0);
+    } while (result < 0 && errno == EINTR);
+    if (result < 0)
+        perror("ocsh: waitpid");
+    return result;
+}
+
+static int exit_code(int status)
+{
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
+}
+
+static int move_fd(int fd, int target)
+{
+    if (fd == target)
+        return 0;
+    int result = dup2(fd, target);
+    if (result < 0)
+        report_error("ocsh: dup2");
+    close(fd);
+    return result;
 }
 
 static int redirect_to(const char *path, int target, int flags)
 {
     int fd = open(path, flags, 0666);
-    if (fd < 0) {
-        perror(path);
-        return -1;
-    }
-    if (fd != target) {
-        int result = dup2(fd, target);
-        close(fd);
-        if (result < 0) {
-            perror("ocsh: dup2");
-            return -1;
-        }
-    }
-    return 0;
+    if (fd < 0)
+        return report_error(path);
+    return move_fd(fd, target);
 }
 
 static int apply_redirections(Shell *shell, const Command *command)
 {
-    for (size_t i = 0; i < command->redirection_count; ++i) {
-        const Token *op = command->redirections[i];
+    for (const Token *op = command->first; op < command->end; ++op) {
+        if (op->kind == WORD)
+            continue;
         char *path = expand(shell, op[1].raw);
         if (!path)
             return -1;
@@ -97,32 +108,9 @@ static int apply_redirections(Shell *shell, const Command *command)
         free(path);
         if (result < 0)
             return -1;
+        ++op;
     }
     return 0;
-}
-
-static bool prepare(Shell *shell, const Tokens *tokens, size_t first,
-                    size_t end, Command *command)
-{
-    command->argv = resize(NULL, (end - first + 1) * sizeof(char *));
-    command->redirections = resize(NULL, (end - first) * sizeof(Token *));
-    for (size_t i = first; i < end; ++i) {
-        const Token *token = &tokens->items[i];
-        if (token->kind == WORD) {
-            char *word = expand(shell, token->raw);
-            if (!word)
-                return false;
-            if (!command->argc)
-                command->assignment = assignment_word(token->raw);
-            command->argv[command->argc++] = word;
-        } else {
-            command->redirections[command->redirection_count++] = token;
-            ++i;
-        }
-    }
-    command->argv[command->argc] = NULL;
-    command->assignment = command->assignment && command->argc == 1;
-    return true;
 }
 
 static int internal_command(Shell *shell, const Command *command)
@@ -132,36 +120,32 @@ static int internal_command(Shell *shell, const Command *command)
     return builtin(shell, command->argc, command->argv);
 }
 
-/* Les builtins au premier plan s'exécutent dans le shell lui-même. */
+/* Une commande interne seule au premier plan modifie le processus du shell. */
 static int in_parent(Shell *shell, const Command *command)
 {
-    if (!command->redirection_count)
+    if ((size_t)(command->end - command->first) == command->argc)
         return internal_command(shell, command);
-
-    fflush(NULL);
-    int saved_input = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
-    int saved_output = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
-    int result = 1;
-    if (saved_input < 0 || saved_output < 0) {
+    fflush(stdout);
+    int saved[] = {fcntl(0, F_DUPFD_CLOEXEC, 3), fcntl(1, F_DUPFD_CLOEXEC, 3)};
+    int status = 1;
+    if (saved[0] < 0 || saved[1] < 0)
         perror("ocsh: sauvegarde des descripteurs");
-    } else {
-        if (apply_redirections(shell, command) == 0)
-            result = internal_command(shell, command);
-        if (fflush(stdout) == EOF && result == 0)
-            result = 1;
-        if (dup2(saved_input, STDIN_FILENO) < 0 ||
-            dup2(saved_output, STDOUT_FILENO) < 0) {
+    else if (apply_redirections(shell, command) == 0)
+        status = internal_command(shell, command);
+    if (fflush(stdout) == EOF && status == 0)
+        status = 1;
+    clearerr(stdout);
+    for (int fd = 0; fd <= 1; ++fd) {
+        if (saved[fd] < 0)
+            continue;
+        if (dup2(saved[fd], fd) < 0) {
             perror("ocsh: restauration des descripteurs");
             shell->exiting = true;
-            result = 1;
+            status = 1;
         }
-        clearerr(stdout);
+        close(saved[fd]);
     }
-    if (saved_input >= 0)
-        close(saved_input);
-    if (saved_output >= 0)
-        close(saved_output);
-    return result;
+    return status;
 }
 
 static void child_command(Shell *shell, Command *command, int input,
@@ -177,19 +161,13 @@ static void child_command(Shell *shell, Command *command, int input,
     set_handler(SIGTSTP, SIG_IGN, 0);
     sigprocmask(SIG_SETMASK, previous, NULL);
 
-    if ((input >= 0 && dup2(input, STDIN_FILENO) < 0) ||
-        (output[1] >= 0 && dup2(output[1], STDOUT_FILENO) < 0)) {
-        perror("ocsh: pipe");
-        _exit(1);
-    }
-    if (input >= 0)
-        close(input);
-    else if (background && redirect_to("/dev/null", STDIN_FILENO, O_RDONLY) < 0)
-        _exit(1);
-    if (output[0] >= 0) {
+    if (output[0] >= 0)
         close(output[0]);
-        close(output[1]);
-    }
+    if ((input >= 0 && move_fd(input, STDIN_FILENO) < 0) ||
+        (output[1] >= 0 && move_fd(output[1], STDOUT_FILENO) < 0))
+        _exit(1);
+    if (input < 0 && background && redirect_to("/dev/null", STDIN_FILENO, O_RDONLY) < 0)
+        _exit(1);
     if (apply_redirections(shell, command) < 0)
         _exit(1);
     int status = internal_command(shell, command);
@@ -206,6 +184,27 @@ static void child_command(Shell *shell, Command *command, int input,
     int error = errno;
     perror(command->argv[0]);
     _exit(error == ENOENT ? 127 : 126);
+}
+
+/* Attend aussi les enfants d'arrière-plan qui se terminent entre-temps. */
+static int wait_pipeline(const pid_t *children, size_t count)
+{
+    int status = 0;
+    for (size_t remaining = count; remaining;) {
+        int result;
+        pid_t pid = wait_child(-1, &result);
+        if (pid < 0)
+            return 1;
+        for (size_t i = 0; i < count; ++i) {
+            if (children[i] != pid)
+                continue;
+            --remaining;
+            if (i + 1 == count)
+                status = exit_code(result);
+            break;
+        }
+    }
+    return status;
 }
 
 static int launch(Shell *shell, Command *commands, size_t count, bool background)
@@ -250,38 +249,15 @@ static int launch(Shell *shell, Command *commands, size_t count, bool background
         close(input);
 
     int status = 0;
-    if (started != count) {
+    if (started < count) {
         for (size_t i = 0; i < started; ++i)
             kill(children[i], SIGKILL);
-    }
-    if (started != count || !background) {
-        /* Attend tout enfant terminé : un job en arrière-plan ne reste pas
-           zombie pendant une longue commande au premier plan. */
-        size_t remaining = started;
-        while (remaining) {
-            int result;
-            pid_t pid = waitpid(-1, &result, 0);
-            if (pid < 0) {
-                if (errno == EINTR)
-                    continue;
-                perror("ocsh: waitpid");
-                status = 1;
-                break;
-            }
-            for (size_t i = 0; i < started; ++i) {
-                if (children[i] != pid)
-                    continue;
-                --remaining;
-                if (i + 1 == started)
-                    status = WIFSIGNALED(result) ? 128 + WTERMSIG(result) :
-                             WEXITSTATUS(result);
-                break;
-            }
-        }
-        if (started != count)
-            status = 1;
-    } else {
+        wait_pipeline(children, started);
+        status = 1;
+    } else if (background) {
         shell->last_background = children[count - 1];
+    } else {
+        status = wait_pipeline(children, count);
     }
     sigprocmask(SIG_SETMASK, &previous, NULL);
     free(children);
@@ -290,46 +266,85 @@ static int launch(Shell *shell, Command *commands, size_t count, bool background
 
 int execute(Shell *shell, const Tokens *tokens, size_t first, size_t end)
 {
-    bool background = tokens->items[end - 1].kind == BACKGROUND;
-    if (background)
-        --end;
+    const Token *token = tokens->items + first;
+    const Token *limit = tokens->items + end;
+    bool background = limit[-1].kind == BACKGROUND;
+    limit -= background;
     size_t count = 1;
-    for (size_t i = first; i < end; ++i)
-        if (tokens->items[i].kind == PIPE)
+    for (const Token *p = token; p < limit; ++p)
+        if (p->kind == PIPE)
             ++count;
 
     Command *commands = resize(NULL, count * sizeof(Command));
-    size_t prepared = 0;
+    char **args = resize(NULL, (end - first + count) * sizeof(char *));
+    size_t used = 0;
     int status = 1;
-    for (size_t i = first; i <= end; ++i) {
-        if (i < end && tokens->items[i].kind != PIPE)
-            continue;
-        Command *command = &commands[prepared++];
-        *command = (Command){0};
-        if (!prepare(shell, tokens, first, i, command))
-            goto cleanup;
-        first = i + 1;
+    for (size_t i = 0; i < count; ++i) {
+        Command *command = &commands[i];
+        *command = (Command){.first = token, .argv = args + used};
+        /* Les chemins des redirections restent dans les tokens d'origine. */
+        for (; token < limit && token->kind != PIPE; ++token) {
+            if (token->kind != WORD) {
+                ++token;
+                continue;
+            }
+            if (!command->argc)
+                command->assignment = assignment_word(token->raw);
+            char *word = expand(shell, token->raw);
+            if (!word)
+                goto cleanup;
+            args[used++] = word;
+            ++command->argc;
+        }
+        command->end = token;
+        command->assignment = command->assignment && command->argc == 1;
+        args[used++] = NULL;
+        if (token < limit)
+            ++token;
     }
     if (count == 1 && !background &&
-        (commands[0].assignment || is_builtin(commands[0].argv[0])))
-        status = in_parent(shell, &commands[0]);
+        (commands[0].assignment || is_builtin(args[0])))
+        status = in_parent(shell, commands);
     else
-        status = -1;
-    if (status < 0)
         status = launch(shell, commands, count, background);
 
 cleanup:
-    for (size_t i = 0; i < prepared; ++i) {
-        for (size_t j = 0; j < commands[i].argc; ++j)
-            free(commands[i].argv[j]);
-        free(commands[i].argv);
-        free(commands[i].redirections);
-    }
+    for (size_t i = 0; i < used; ++i)
+        free(args[i]);
+    free(args);
     free(commands);
     return status;
 }
 
-/* Drainage du pipe avant waitpid, même si la sortie dépasse sa capacité. */
+/* Lit la sortie avant d'attendre, même si elle dépasse la capacité du pipe. */
+static char *read_capture(int fd)
+{
+    FILE *stream = fdopen(fd, "r");
+    if (!stream) {
+        perror("ocsh: fdopen");
+        close(fd);
+        return NULL;
+    }
+    Buffer output = {0};
+    char *chunk = NULL;
+    size_t capacity = 0;
+    ssize_t count;
+    while ((count = getdelim(&chunk, &capacity, '\0', stream)) > 0)
+        append_text(&output, chunk, (size_t)count - (chunk[count - 1] == '\0'));
+    free(chunk);
+    int failed = ferror(stream);
+    if (failed)
+        report_error("ocsh: lecture de substitution");
+    fclose(stream);
+    if (failed) {
+        free(output.text);
+        return NULL;
+    }
+    while (output.length && output.text[output.length - 1] == '\n')
+        output.text[--output.length] = '\0';
+    return output.text ? output.text : copy_range("", 0);
+}
+
 char *capture(Shell *shell, const char *text)
 {
     if (shell->substitution_depth >= 64) {
@@ -346,11 +361,8 @@ char *capture(Shell *shell, const char *text)
     pid_t pid = fork();
     if (pid == 0) {
         close(descriptors[0]);
-        if (dup2(descriptors[1], STDOUT_FILENO) < 0) {
-            perror("ocsh: dup2");
+        if (move_fd(descriptors[1], STDOUT_FILENO) < 0)
             _exit(1);
-        }
-        close(descriptors[1]);
         set_handler(SIGINT, SIG_DFL, 0);
         sigprocmask(SIG_SETMASK, &previous, NULL);
         ++shell->substitution_depth;
@@ -362,40 +374,12 @@ char *capture(Shell *shell, const char *text)
     char *result = NULL;
     if (pid < 0) {
         perror("ocsh: fork");
-    } else {
-        FILE *stream = fdopen(descriptors[0], "r");
-        if (!stream) {
-            perror("ocsh: fdopen");
-        } else {
-            descriptors[0] = -1;
-            size_t length = 0, capacity = 256;
-            result = resize(NULL, capacity);
-            int byte;
-            while ((byte = fgetc(stream)) != EOF) {
-                if (byte == 0)
-                    continue;
-                if (length + 1 == capacity) {
-                    capacity *= 2;
-                    result = resize(result, capacity);
-                }
-                result[length++] = (char)byte;
-            }
-            if (ferror(stream)) {
-                perror("ocsh: lecture de substitution");
-                free(result);
-                result = NULL;
-            } else {
-                while (length && result[length - 1] == '\n')
-                    --length;
-                result[length] = '\0';
-            }
-            fclose(stream);
-        }
-    }
-    if (descriptors[0] >= 0)
         close(descriptors[0]);
-    if (pid > 0)
-        wait_for(pid);
+    } else {
+        result = read_capture(descriptors[0]);
+        int status;
+        wait_child(pid, &status);
+    }
     sigprocmask(SIG_SETMASK, &previous, NULL);
     return result;
 }

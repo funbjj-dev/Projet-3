@@ -4,7 +4,7 @@
 
 ## Compiler et lancer
 
-Il faut un terminal Linux, un compilateur C17 et `make`. Sous Ubuntu, ces outils sont fournis par le paquet `build-essential`. Le programme utilise la bibliothèque C du système.
+Il faut un terminal Linux, un compilateur C17, GNU Readline et `make`. Sous Ubuntu, ces outils sont fournis par les paquets `build-essential` et `libreadline-dev`. Readline gère la saisie interactive, l’historique et la complétion.
 
 À la racine du dépôt, lancez les commandes suivantes.
 

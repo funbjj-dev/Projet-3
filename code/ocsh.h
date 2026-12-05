@@ -34,10 +34,15 @@ typedef struct {
     char **argv;
     size_t argc;
     bool assignment;
-    const Token **redirections;
-    size_t redirection_count;
+    const Token *first, *end;
 } Command;
 
+typedef struct {
+    char *text;
+    size_t length, capacity;
+} Buffer;
+
+void append_text(Buffer *buffer, const char *text, size_t length);
 void *resize(void *memory, size_t bytes);
 char *copy_range(const char *start, size_t length);
 int tokenize(const char *text, Tokens *tokens);
@@ -47,7 +52,7 @@ bool variable_name(const char *name);
 bool assignment_word(const char *raw);
 const char *get_variable(const Shell *shell, const char *name);
 int set_variable(Shell *shell, const char *name, const char *value, bool exported);
-int assign_variable(Shell *shell, const char *assignment);
+int assign_variable(Shell *shell, char *assignment);
 void free_variables(Shell *shell);
 int run_text(Shell *shell, const char *text);
 int execute(Shell *shell, const Tokens *tokens, size_t first, size_t end);
